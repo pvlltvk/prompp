@@ -1,0 +1,8 @@
+groups:
+  - name: templated
+    rules:
+      - record: templated_rule
+        expr: 'vector(1) * {{ env "PP_TEST_TEMPLATE_SCALE" }}'
+        labels:
+          dc: '{{ env "PP_TEST_TEMPLATE_DC" }}'
+        template: true

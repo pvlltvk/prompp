@@ -1,0 +1,7 @@
+groups:
+  - name: templated_group_override
+    template: true
+    rules:
+      - record: group_override_static_rule
+        template: false
+        expr: 'vector(3)'

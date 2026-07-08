@@ -1,0 +1,7 @@
+groups:
+  - name: templated-group
+    template: true
+    rules:
+      - record: override_false_rule
+        template: false
+        expr: '{{ env "FOO" }}'

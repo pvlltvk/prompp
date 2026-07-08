@@ -1,0 +1,9 @@
+groups:
+  - name: templated-group
+    template: true
+    rules:
+      - record: static_override_rule
+        template: false
+        expr: 'sum(rate(http_requests_total[5m]))'
+      - record: templated_default_rule
+        expr: 'vector(1) * {{ env "SCALE" }}'

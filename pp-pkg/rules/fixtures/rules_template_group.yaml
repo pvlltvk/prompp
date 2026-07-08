@@ -1,0 +1,6 @@
+groups:
+  - name: templated_group
+    template: true
+    rules:
+      - record: group_templated_rule
+        expr: 'vector(2)'

@@ -30,6 +30,7 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/rulefmt"
 	"github.com/prometheus/prometheus/notifier"
+	"github.com/prometheus/prometheus/pp-pkg/ruletemplate"
 	"github.com/prometheus/prometheus/pp/go/cppbridge"
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/promql/parser"
@@ -322,6 +323,26 @@ func (m *Manager) LoadGroups(
 
 			rules := make([]Rule, 0, len(rg.Rules))
 			for _, r := range rg.Rules {
+				// PP_CHANGES.md: rebuild on cpp start
+				// A recording rule is templated when its effective
+				// 'template' setting (see rulefmt.RuleNode.Templated,
+				// which this shares with rulefmt validation so the two
+				// cannot drift) is true; rulefmt.RuleNode's own validation
+				// already rejects an effective 'template' of true on an
+				// alerting rule, so there is nothing more to check for
+				// that case here.
+				templated := r.Templated(rg) && r.Record.Value != ""
+
+				if templated {
+					rule, err := m.newTemplatedRecordingRule(fn, r)
+					if err != nil {
+						return nil, []error{err}
+					}
+					rules = append(rules, rule)
+					continue
+				}
+				// PP_CHANGES.md: rebuild on cpp end
+
 				expr, err := m.opts.GroupLoader.Parse(r.Expr.Value)
 				if err != nil {
 					return nil, []error{fmt.Errorf("%s: %w", fn, err)}
@@ -374,6 +395,51 @@ func (m *Manager) LoadGroups(
 
 	return groups, nil
 }
+
+// PP_CHANGES.md: rebuild on cpp start
+// newTemplatedRecordingRule builds a templated *RecordingRule from r: an
+// Expander for the rule's expression, one Expander per label value, and an
+// initial parsed expression obtained by rendering and parsing the
+// expression template exactly once against context.Background(), bounded
+// only by the Expander's own timeout. Unlike a rule's regular PromQL parse
+// error, this initial render is not deferred to the rule's first
+// evaluation: a failure here is treated as a load error, in keeping with
+// the fail-fast behaviour LoadGroups already applies to a static rule's
+// PromQL syntax errors.
+func (m *Manager) newTemplatedRecordingRule(fn string, r rulefmt.RuleNode) (*RecordingRule, error) {
+	logger := log.With(m.logger, "record", r.Record.Value)
+
+	exprTmpl, err := ruletemplate.New(r.Record.Value, r.Expr.Value, ruletemplate.DefaultTimeout, logger)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", fn, err)
+	}
+
+	var labelTmpls map[string]*ruletemplate.Expander
+	if len(r.Labels) > 0 {
+		labelTmpls = make(map[string]*ruletemplate.Expander, len(r.Labels))
+		for name, value := range r.Labels {
+			labelTmpl, err := ruletemplate.New(r.Record.Value, value, ruletemplate.DefaultTimeout, log.With(logger, "label", name))
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", fn, err)
+			}
+			labelTmpls[name] = labelTmpl
+		}
+	}
+
+	renderedExpr, err := exprTmpl.Render(context.Background())
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", fn, err)
+	}
+
+	initialExpr, err := parser.ParseExpr(renderedExpr)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", fn, err)
+	}
+
+	return NewTemplatedRecordingRule(r.Record.Value, initialExpr, exprTmpl, labels.FromMap(r.Labels), labelTmpls), nil
+}
+
+// PP_CHANGES.md: rebuild on cpp end
 
 // RuleGroups returns the list of manager's rule groups.
 func (m *Manager) RuleGroups() []*Group {

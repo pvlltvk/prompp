@@ -1,0 +1,8 @@
+groups:
+  - name: templated-group
+    template: true
+    rules:
+      - record: my:requests:rate5m
+        expr: 'sum(rate(http_requests_total{job="{{ env "JOB" }}"}[5m]))'
+        labels:
+          environment: '{{ env "ENVIRONMENT" }}'

@@ -1,0 +1,8 @@
+groups:
+  - name: templated
+    rules:
+      - record: my:requests:rate5m
+        template: true
+        expr: 'sum(up{job="{{ .Job }"})'
+        labels:
+          severity: page

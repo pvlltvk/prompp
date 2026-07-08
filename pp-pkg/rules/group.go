@@ -884,6 +884,20 @@ func buildDependencyMap(rules []Rule) dependencyMap {
 		name := rule.Name()
 		outputs[name] = append(outputs[name], rule)
 
+		// PP_CHANGES.md: rebuild on cpp start
+		// A templated recording rule's query is re-rendered from its Go
+		// template on every evaluation, so the AST inspected here reflects
+		// only the load-time render: it may name entirely different series
+		// (or none at all) by the next evaluation. Any dependency analysis
+		// based on it would therefore be unreliable, so treat the whole
+		// group as indeterminate, exactly like the wildcard-selector case
+		// below. This forces the group's rules to evaluate sequentially.
+		if rr, ok := rule.(*RecordingRule); ok && rr.Templated() {
+			indeterminate = true
+			break
+		}
+		// PP_CHANGES.md: rebuild on cpp end
+
 		parser.Inspect(rule.Query(), func(node parser.Node, path []parser.Node) error {
 			if n, ok := node.(*parser.VectorSelector); ok {
 				// A wildcard metric expression means we cannot reliably determine if this rule depends on any other,

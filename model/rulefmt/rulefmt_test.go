@@ -81,6 +81,32 @@ func TestParseFileFailure(t *testing.T) {
 			filename: "record_and_keep_firing_for.bad.yaml",
 			errMsg:   "invalid field 'keep_firing_for' in recording rule",
 		},
+		{
+			filename: "template_missing_flag.bad.yaml",
+			errMsg:   "could not parse expression",
+		},
+		{
+			filename: "template_alert_not_allowed.bad.yaml",
+			errMsg:   "field 'template' is only supported for recording rules",
+		},
+		{
+			filename: "template_syntax_error.bad.yaml",
+			errMsg:   "could not parse templated expression",
+		},
+		{
+			filename: "template_label_syntax_error.bad.yaml",
+			errMsg:   `label "environment": could not parse templated value`,
+		},
+		{
+			// An explicit rule-level 'template: false' inside a
+			// 'template: true' group must be honored: this rule's expr is
+			// then validated as plain PromQL rather than a Go template, and
+			// '{{ env "FOO" }}' is not valid PromQL, so this proves the
+			// override actually took effect rather than being silently
+			// ignored in favor of the group's default.
+			filename: "template_group_override_false.bad.yaml",
+			errMsg:   "could not parse expression",
+		},
 	}
 
 	for _, c := range table {
@@ -89,6 +115,129 @@ func TestParseFileFailure(t *testing.T) {
 		require.Error(t, errs[0])
 		require.Containsf(t, errs[0].Error(), c.errMsg, "Expected error for %s.", c.filename)
 	}
+}
+
+// TestGoTemplateRecordingRulesSuccess checks that opt-in Go-template recording
+// rules, whether enabled at the rule level or via the group-level default,
+// pass validation.
+func TestGoTemplateRecordingRulesSuccess(t *testing.T) {
+	for _, filename := range []string{
+		"template_recording.good.yaml",
+		"template_group_default.good.yaml",
+		"template_group_override_false.good.yaml",
+	} {
+		t.Run(filename, func(t *testing.T) {
+			rgs, errs := ParseFile(filepath.Join("testdata", filename))
+			require.Empty(t, errs, "unexpected errors parsing %s", filename)
+			require.NotNil(t, rgs)
+		})
+	}
+}
+
+// TestValidateGoTemplateSyntax exercises the load-time Go template syntax
+// checker directly. It parses against the same function map used at
+// evaluation time (see validateGoTemplateSyntax), so a call to a function
+// that is not registered there is now rejected here too, at check time,
+// rather than only failing later when pp-pkg/ruletemplate.New constructs
+// the rule's real Expander.
+func TestValidateGoTemplateSyntax(t *testing.T) {
+	tests := []struct {
+		name    string
+		text    string
+		wantErr bool
+	}{
+		{
+			name: "plain string",
+			text: "no templating here",
+		},
+		{
+			name: "known field access",
+			text: `up{job="{{ .Job }}"}`,
+		},
+		{
+			name: "call to a known runtime function (env)",
+			text: `{{ env "JOB" }}`,
+		},
+		{
+			name: "call to a known runtime function (upper, sprig)",
+			text: `{{ "job" | upper }}`,
+		},
+		{
+			name: "call to a known runtime function (readFile)",
+			text: `{{ readFile "/etc/hostname" }}`,
+		},
+		{
+			name: "call to a known runtime function (regexReplaceAll)",
+			text: `{{ regexReplaceAll "a" "b" "abc" }}`,
+		},
+		{
+			name: "call to a known runtime function (fail, sprig)",
+			text: `{{ fail "boom" }}`,
+		},
+		{
+			name:    "call to an unknown function",
+			text:    `{{ nosuchfunc }}`,
+			wantErr: true,
+		},
+		{
+			name:    "unclosed action",
+			text:    `up{job="{{ .Job }"}`,
+			wantErr: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateGoTemplateSyntax(tt.text)
+			if tt.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+// TestRuleTemplateFieldRoundTrip checks that the 'template' field on the
+// marshaling Rule struct survives a YAML round trip, for all three of its
+// states: unset (nil, inherits the owning group's default), explicitly
+// true, and explicitly false (opts out of a group's 'template: true'
+// default).
+func TestRuleTemplateFieldRoundTrip(t *testing.T) {
+	trueVal, falseVal := true, false
+
+	in := Rule{
+		Record:   "my:requests:rate5m",
+		Expr:     `sum(rate(http_requests_total{job="{{ env "JOB" }}"}[5m]))`,
+		Template: &trueVal,
+		Labels:   map[string]string{"environment": `{{ env "ENVIRONMENT" }}`},
+	}
+
+	out, err := yaml.Marshal(in)
+	require.NoError(t, err)
+	require.Contains(t, string(out), "template: true")
+
+	var roundTripped Rule
+	require.NoError(t, yaml.Unmarshal(out, &roundTripped))
+	require.Equal(t, in, roundTripped)
+
+	// An explicit 'template: false' (an override of a group's
+	// 'template: true' default) must round-trip too, distinctly from the
+	// field being left unset entirely.
+	explicitlyStatic := Rule{Record: "my:requests:rate5m", Expr: "up", Template: &falseVal}
+	out, err = yaml.Marshal(explicitlyStatic)
+	require.NoError(t, err)
+	require.Contains(t, string(out), "template: false")
+
+	roundTripped = Rule{}
+	require.NoError(t, yaml.Unmarshal(out, &roundTripped))
+	require.Equal(t, explicitlyStatic, roundTripped)
+
+	// A rule that doesn't opt in (or out) of templating should omit the
+	// field, distinctly from an explicit 'template: false'.
+	notTemplated := Rule{Record: "my:requests:rate5m", Expr: "up"}
+	out, err = yaml.Marshal(notTemplated)
+	require.NoError(t, err)
+	require.NotContains(t, string(out), "template")
 }
 
 func TestTemplateParsing(t *testing.T) {

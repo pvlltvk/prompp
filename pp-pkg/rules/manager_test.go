@@ -41,6 +41,7 @@ import (
 	"github.com/prometheus/prometheus/model/rulefmt"
 	"github.com/prometheus/prometheus/model/timestamp"
 	"github.com/prometheus/prometheus/model/value"
+	"github.com/prometheus/prometheus/pp-pkg/ruletemplate"
 	pp_pkg_storage "github.com/prometheus/prometheus/pp-pkg/storage"
 	pp_storage "github.com/prometheus/prometheus/pp/go/storage"
 	"github.com/prometheus/prometheus/pp/go/storage/catalog"
@@ -1665,6 +1666,108 @@ func TestManager_LoadGroups_ShouldCheckWhetherEachRuleHasDependentsAndDependenci
 			require.Truef(t, r.NoDependencyRules(), "rule: %s", r.String())
 		}
 	})
+}
+
+// TestManager_LoadGroups_Templated checks LoadGroups' handling of templated
+// recording rules: a rule-level 'template: true', a group-level
+// 'template: true' that applies to a plain recording rule, and a templated
+// rule whose expression fails to render at load time.
+func TestManager_LoadGroups_Templated(t *testing.T) {
+	ruleManager, err := NewManager(&ManagerOptions{
+		Context: context.Background(),
+		Logger:  log.NewNopLogger(),
+	})
+	require.NoError(t, err)
+
+	findRule := func(t *testing.T, groups map[string]*Group, name string) *RecordingRule {
+		t.Helper()
+		for _, g := range groups {
+			for _, r := range g.rules {
+				if r.Name() == name {
+					rr, ok := r.(*RecordingRule)
+					require.Truef(t, ok, "rule %q is not a *RecordingRule", name)
+					return rr
+				}
+			}
+		}
+		t.Fatalf("rule %q not found", name)
+		return nil
+	}
+
+	t.Run("rule-level template renders at load time and seeds Query", func(t *testing.T) {
+		t.Setenv("PP_TEST_TEMPLATE_SCALE", "3")
+		t.Setenv("PP_TEST_TEMPLATE_DC", "fra1")
+
+		groups, errs := ruleManager.LoadGroups(time.Second, labels.EmptyLabels(), "", nil, []string{"fixtures/rules_template.yaml"}...)
+		require.Empty(t, errs)
+		require.Len(t, groups, 1)
+
+		rule := findRule(t, groups, "templated_rule")
+		require.True(t, rule.Templated())
+
+		wantExpr, err := parser.ParseExpr("vector(1) * 3")
+		require.NoError(t, err)
+		require.Equal(t, wantExpr.String(), rule.Query().String())
+	})
+
+	t.Run("group-level template applies to a recording rule", func(t *testing.T) {
+		groups, errs := ruleManager.LoadGroups(time.Second, labels.EmptyLabels(), "", nil, []string{"fixtures/rules_template_group.yaml"}...)
+		require.Empty(t, errs)
+		require.Len(t, groups, 1)
+
+		rule := findRule(t, groups, "group_templated_rule")
+		require.True(t, rule.Templated())
+	})
+
+	t.Run("rule-level template: false overrides a templated group", func(t *testing.T) {
+		groups, errs := ruleManager.LoadGroups(time.Second, labels.EmptyLabels(), "", nil, []string{"fixtures/rules_template_group_override.yaml"}...)
+		require.Empty(t, errs)
+		require.Len(t, groups, 1)
+
+		rule := findRule(t, groups, "group_override_static_rule")
+		require.False(t, rule.Templated(), "an explicit rule-level 'template: false' must override the group's 'template: true' default")
+	})
+
+	t.Run("a render failure at load time is a load error", func(t *testing.T) {
+		groups, errs := ruleManager.LoadGroups(time.Second, labels.EmptyLabels(), "", nil, []string{"fixtures/rules_template_invalid.yaml"}...)
+		require.Nil(t, groups)
+		require.Len(t, errs, 1)
+		require.ErrorContains(t, errs[0], "boom")
+	})
+}
+
+// TestDependencyMapIndeterminateForTemplatedRecordingRule checks that a
+// group containing a templated recording rule is always treated as
+// indeterminate by buildDependencyMap: since the rule's query is
+// re-rendered on every evaluation, any dependency relationships inferred
+// from its load-time AST could be stale by the next evaluation.
+func TestDependencyMapIndeterminateForTemplatedRecordingRule(t *testing.T) {
+	ctx := context.Background()
+	opts := &ManagerOptions{
+		Context: ctx,
+		Logger:  log.NewNopLogger(),
+	}
+
+	exprTmpl, err := ruletemplate.New("templated", `vector(1)`, 0, log.NewNopLogger())
+	require.NoError(t, err)
+	initialExpr, err := parser.ParseExpr("vector(1)")
+	require.NoError(t, err)
+	rule := NewTemplatedRecordingRule("templated", initialExpr, exprTmpl, labels.EmptyLabels(), nil)
+
+	expr, err := parser.ParseExpr("1")
+	require.NoError(t, err)
+	rule2 := NewRecordingRule("one", expr, labels.Labels{})
+
+	group, err := NewGroup(GroupOptions{
+		Name:     "rule_group",
+		Interval: time.Second,
+		Rules:    []Rule{rule, rule2},
+		Opts:     opts,
+	})
+	require.NoError(t, err)
+
+	depMap := buildDependencyMap(group.rules)
+	require.Nil(t, depMap)
 }
 
 func TestDependencyMap(t *testing.T) {

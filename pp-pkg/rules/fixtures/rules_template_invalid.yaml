@@ -1,0 +1,6 @@
+groups:
+  - name: templated_invalid
+    rules:
+      - record: bad_templated_rule
+        expr: '{{ fail "boom" }}'
+        template: true

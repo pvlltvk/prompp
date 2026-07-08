@@ -23,13 +23,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/devopsext/tools/render/lite" // PP_CHANGES.md: rebuild on cpp
 	"github.com/prometheus/common/model"
 	"gopkg.in/yaml.v3"
 
 	"github.com/prometheus/prometheus/model/timestamp"
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/promql/parser"
-	"github.com/prometheus/prometheus/template"
+	promtemplate "github.com/prometheus/prometheus/template"
 )
 
 // Error represents semantic errors on parsing rule groups.
@@ -114,7 +115,7 @@ func (g *RuleGroups) Validate(node ruleGroups) (errs []error) {
 		set[g.Name] = struct{}{}
 
 		for i, r := range g.Rules {
-			for _, node := range g.Rules[i].Validate() {
+			for _, node := range g.Rules[i].Validate(g) {
 				var ruleName yaml.Node
 				if r.Alert.Value != "" {
 					ruleName = r.Alert
@@ -141,6 +142,10 @@ type RuleGroup struct {
 	QueryOffset *model.Duration `yaml:"query_offset,omitempty"`
 	Limit       int             `yaml:"limit,omitempty"`
 	Rules       []RuleNode      `yaml:"rules"`
+	// Template, when true, marks every recording rule in the group as using
+	// Go templates in its expression and label values, unless a rule
+	// explicitly overrides it. It has no effect on alerting rules.
+	Template bool `yaml:"template,omitempty"` // PP_CHANGES.md: rebuild on cpp
 }
 
 // Rule describes an alerting or recording rule.
@@ -152,6 +157,13 @@ type Rule struct {
 	KeepFiringFor model.Duration    `yaml:"keep_firing_for,omitempty"`
 	Labels        map[string]string `yaml:"labels,omitempty"`
 	Annotations   map[string]string `yaml:"annotations,omitempty"`
+	// Template, when non-nil, marks a recording rule's expression and label
+	// values as Go templates that are rendered at evaluation time (true) or
+	// explicitly opts the rule out of a 'template: true' default inherited
+	// from its owning group (false). A nil value means the rule has no
+	// opinion of its own and inherits the group's default. It is only
+	// valid, set to either value, on recording rules.
+	Template *bool `yaml:"template,omitempty"` // PP_CHANGES.md: rebuild on cpp
 }
 
 // RuleNode adds yaml.v3 layer to support line and column outputs for invalid rules.
@@ -163,10 +175,36 @@ type RuleNode struct {
 	KeepFiringFor model.Duration    `yaml:"keep_firing_for,omitempty"`
 	Labels        map[string]string `yaml:"labels,omitempty"`
 	Annotations   map[string]string `yaml:"annotations,omitempty"`
+	// Template, when non-nil, marks a recording rule's expression and label
+	// values as Go templates that are rendered at evaluation time (true) or
+	// explicitly opts the rule out of a 'template: true' default inherited
+	// from its owning group (false). A nil value means the rule has no
+	// opinion of its own and inherits the group's default. It is only
+	// valid, set to either value, on recording rules.
+	Template *bool `yaml:"template,omitempty"` // PP_CHANGES.md: rebuild on cpp
 }
 
-// Validate the rule and return a list of encountered errors.
-func (r *RuleNode) Validate() (nodes []WrappedError) {
+// PP_CHANGES.md: rebuild on cpp start
+
+// Templated reports whether r is templated: r's own 'template' field wins
+// when set, explicit or not, over group's 'template' default; when r's
+// field is unset (nil), group's default applies. This is the single source
+// of truth for resolving a rule's effective 'template' setting, shared by
+// Validate below and by pp-pkg/rules.Manager.LoadGroups, so that validation
+// and load-time behaviour cannot drift apart.
+func (r *RuleNode) Templated(group RuleGroup) bool {
+	if r.Template != nil {
+		return *r.Template
+	}
+	return group.Template
+}
+
+// PP_CHANGES.md: rebuild on cpp end
+
+// Validate the rule and return a list of encountered errors. The group
+// parameter provides the rule's owning group so that a group-level
+// 'template' default can be taken into account.
+func (r *RuleNode) Validate(group RuleGroup) (nodes []WrappedError) { // PP_CHANGES.md: rebuild on cpp: added group param for templated rules
 	if r.Record.Value != "" && r.Alert.Value != "" {
 		nodes = append(nodes, WrappedError{
 			err:     fmt.Errorf("only one of 'record' and 'alert' must be set"),
@@ -182,12 +220,35 @@ func (r *RuleNode) Validate() (nodes []WrappedError) {
 		})
 	}
 
+	// PP_CHANGES.md: rebuild on cpp start
+	// A rule is templated when its effective 'template' setting (see
+	// Templated) is true. An alerting rule with an effective 'template' of
+	// true is a validation error below, so a templated recordTemplated can
+	// only be true here for a recording rule.
+	templated := r.Templated(group)
+	recordTemplated := r.Record.Value != "" && templated
+
+	if r.Alert.Value != "" && templated {
+		nodes = append(nodes, WrappedError{
+			err:  fmt.Errorf("field 'template' is only supported for recording rules"),
+			node: &r.Alert,
+		})
+	}
+	// PP_CHANGES.md: rebuild on cpp end
+
 	if r.Expr.Value == "" {
 		nodes = append(nodes, WrappedError{
 			err:  fmt.Errorf("field 'expr' must be set in rule"),
 			node: &r.Expr,
 		})
-	} else if _, err := parser.ParseExpr(r.Expr.Value); err != nil {
+	} else if recordTemplated { // PP_CHANGES.md: rebuild on cpp start
+		if err := validateGoTemplateSyntax(r.Expr.Value); err != nil {
+			nodes = append(nodes, WrappedError{
+				err:  fmt.Errorf("could not parse templated expression: %w", err),
+				node: &r.Expr,
+			})
+		}
+	} else if _, err := parser.ParseExpr(r.Expr.Value); err != nil { // PP_CHANGES.md: rebuild on cpp end
 		nodes = append(nodes, WrappedError{
 			err:  fmt.Errorf("could not parse expression: %w", err),
 			node: &r.Expr,
@@ -227,11 +288,24 @@ func (r *RuleNode) Validate() (nodes []WrappedError) {
 			})
 		}
 
+		// LabelValue.IsValid only checks that the value is valid UTF-8, which
+		// still holds for a Go template string, so this check remains valid
+		// regardless of whether the rule is templated.
 		if !model.LabelValue(v).IsValid() {
 			nodes = append(nodes, WrappedError{
 				err: fmt.Errorf("invalid label value: %s", v),
 			})
 		}
+
+		// PP_CHANGES.md: rebuild on cpp start
+		if recordTemplated {
+			if err := validateGoTemplateSyntax(v); err != nil {
+				nodes = append(nodes, WrappedError{
+					err: fmt.Errorf("label %q: could not parse templated value: %w", k, err),
+				})
+			}
+		}
+		// PP_CHANGES.md: rebuild on cpp end
 	}
 
 	for k := range r.Annotations {
@@ -249,6 +323,50 @@ func (r *RuleNode) Validate() (nodes []WrappedError) {
 	return
 }
 
+// PP_CHANGES.md: rebuild on cpp start
+
+// validateGoTemplateSyntax performs a load-time syntax check of a Go
+// template string used in a templated recording rule's expression or label
+// value.
+//
+// It parses text with exactly the function map that pp-pkg/rules.Manager
+// registers at evaluation time via pp-pkg/ruletemplate.Expander
+// (github.com/devopsext/tools/render/lite's funcmap, layered over Sprig's
+// general-purpose functions): both this function and
+// pp-pkg/ruletemplate.New build their *text/template.Template through
+// lite.NewTextTemplate, so a function name accepted here is guaranteed to
+// be accepted at evaluation time too, and vice versa.
+// text/template.Parse resolves function identifiers eagerly, so a call to a
+// function that is not in that funcmap is reported here as a genuine
+// "function ... not defined" error, exactly as pp-pkg/ruletemplate.New
+// would report it at rule-load time; a real syntax error, such as an
+// unclosed action, is reported the same way. lite.NewTextTemplate only
+// parses text, it never executes the template, so this is safe to call on
+// untrusted rule text.
+//
+// model/rulefmt intentionally depends on the third-party
+// github.com/devopsext/tools/render/lite package directly here, rather than
+// on pp-pkg/ruletemplate: model/ is a lower layer, shared with the vanilla
+// rules/ package (which also imports model/rulefmt), and must not depend on
+// prompp-specific pp-pkg/ code.
+func validateGoTemplateSyntax(text string) error {
+	if text == "" {
+		// lite.NewTextTemplate rejects empty content outright; an empty
+		// label value or expression is a pre-existing, unrelated
+		// validation concern (or non-concern) handled elsewhere, not a
+		// template syntax error.
+		return nil
+	}
+
+	_, err := lite.NewTextTemplate(lite.TemplateOptions{
+		Content:    text,
+		TimeFormat: time.RFC3339Nano,
+	}, nil)
+	return err
+}
+
+// PP_CHANGES.md: rebuild on cpp end
+
 // testTemplateParsing checks if the templates used in labels and annotations
 // of the alerting rules are parsed correctly.
 func testTemplateParsing(rl *RuleNode) (errs []error) {
@@ -258,7 +376,7 @@ func testTemplateParsing(rl *RuleNode) (errs []error) {
 	}
 
 	// Trying to parse templates.
-	tmplData := template.AlertTemplateData(map[string]string{}, map[string]string{}, "", promql.Sample{})
+	tmplData := promtemplate.AlertTemplateData(map[string]string{}, map[string]string{}, "", promql.Sample{})
 	defs := []string{
 		"{{$labels := .Labels}}",
 		"{{$externalLabels := .ExternalLabels}}",
@@ -266,7 +384,7 @@ func testTemplateParsing(rl *RuleNode) (errs []error) {
 		"{{$value := .Value}}",
 	}
 	parseTest := func(text string) error {
-		tmpl := template.NewTemplateExpander(
+		tmpl := promtemplate.NewTemplateExpander(
 			context.TODO(),
 			strings.Join(append(defs, text), ""),
 			"__alert_"+rl.Alert.Value,

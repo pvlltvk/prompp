@@ -1,0 +1,11 @@
+groups:
+  - name: templated-alert
+    rules:
+      - alert: InstanceDown
+        template: true
+        expr: up == 0
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "Instance {{ $labels.instance }} down"
