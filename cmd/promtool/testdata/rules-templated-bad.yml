@@ -1,0 +1,8 @@
+# A rules file with an invalid Go template: the '{{' action is never closed.
+
+groups:
+  - name: templated-rules
+    rules:
+      - record: instance:cpu_usage:threshold_alert
+        template: true
+        expr: instance:cpu_usage:rate5m > {{ env "CPU_USAGE_ALERT_THRESHOLD"

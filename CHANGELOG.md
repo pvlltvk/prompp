@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Features
+1. **Go templates in recording rules.** Recording rule expressions and label values can now be [Go templates](https://pkg.go.dev/text/template), opted into via a new `template: true` field on a rule or as a group-level default (recording rules only); a rule can also explicitly set `template: false` to opt back out of a group-level `template: true` default. Templates are re-rendered at **every evaluation** with access to environment variables and a curated function set from `github.com/devopsext/tools` render/lite (`env`, `readFile`, regex helpers, JSON/YAML conversion, `gjson`, `jsonata`, `httpGet`, Sprig, and so on — no shell, SSH, or cloud-SDK functions), subject to a 5-second render timeout per template call; a template function that is already blocked when the timeout elapses may keep running in the background rather than being interrupted, and a label value that renders to the empty string drops that label. Template syntax, including the set of functions a template calls, is validated at load time against the exact function set available at evaluation time, and the expression is rendered and parsed as PromQL once up front, so a broken template (or a call to an unknown function) fails the rule-group load, and `promtool check rules`, immediately. Groups containing templated rules are always evaluated sequentially (their dependency map is indeterminate), so keeping templated rules in dedicated groups is recommended. Implemented in the new `pp-pkg/ruletemplate` package; see "Templated recording rules" in `docs/configuration/recording_rules.md`.
+
 ## v0.8.0
 
 ### Features

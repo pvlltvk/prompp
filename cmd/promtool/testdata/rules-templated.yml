@@ -1,0 +1,16 @@
+# A rules file exercising templated recording rules ('template: true').
+
+groups:
+  - name: templated-rules
+    rules:
+      - record: instance:cpu_usage:threshold_alert
+        template: true
+        expr: instance:cpu_usage:rate5m > {{ env "CPU_USAGE_ALERT_THRESHOLD" }}
+        labels:
+          tier: '{{ env "SERVICE_TIER" }}'
+
+  - name: templated-group
+    template: true
+    rules:
+      - record: job:test:templated_default
+        expr: sum without(instance) (count_over_time(test[1m]))

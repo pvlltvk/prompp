@@ -551,6 +551,29 @@ func TestCheckRulesWithRuleFiles(t *testing.T) {
 	})
 }
 
+// TestCheckRulesTemplated verifies that 'promtool check rules' accepts a
+// templated recording rule (one with 'template: true' on a rule or its
+// owning group), rejects one whose Go template syntax is invalid (an
+// unclosed action), and rejects one that calls a function that is not
+// registered in the render funcmap used at evaluation time, using the same
+// rulefmt-based validation as any other rule file.
+func TestCheckRulesTemplated(t *testing.T) {
+	t.Run("templated-good", func(t *testing.T) {
+		exitCode := CheckRules(newLintConfig(lintOptionDuplicateRules, false), "./testdata/rules-templated.yml")
+		require.Equal(t, successExitCode, exitCode, "")
+	})
+
+	t.Run("templated-bad", func(t *testing.T) {
+		exitCode := CheckRules(newLintConfig(lintOptionDuplicateRules, false), "./testdata/rules-templated-bad.yml")
+		require.Equal(t, failureExitCode, exitCode, "")
+	})
+
+	t.Run("templated-unknown-func", func(t *testing.T) {
+		exitCode := CheckRules(newLintConfig(lintOptionDuplicateRules, false), "./testdata/rules-templated-unknown-func.yml")
+		require.Equal(t, failureExitCode, exitCode, "")
+	})
+}
+
 func TestTSDBDumpCommand(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping test in short mode.")

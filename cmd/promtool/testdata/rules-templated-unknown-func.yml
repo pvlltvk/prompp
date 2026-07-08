@@ -1,0 +1,9 @@
+# A rules file with a syntactically valid Go template that calls a function
+# that is not registered in the render funcmap used at evaluation time.
+
+groups:
+  - name: templated-rules
+    rules:
+      - record: instance:cpu_usage:threshold_alert
+        template: true
+        expr: instance:cpu_usage:rate5m > {{ nosuchfunc "CPU_USAGE_ALERT_THRESHOLD" }}
